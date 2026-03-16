@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import platform
 import re
@@ -11,6 +12,7 @@ import sys
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
@@ -23,10 +25,27 @@ DEFAULT_FPS = 30.0
 DEFAULT_COLOR = "00E5FF"
 DEFAULT_MODE = "cline"
 DEFAULT_SCALE = "sqrt"
+DEFAULT_PRESET = "mirrored"
+DEFAULT_TRACK_NAME = "Waveform Overlay"
 SCRIPT_FILENAME = "WaveformOverlayGenerator.py"
 MAC_RESOLVE_API_MODULES = (
     "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules",
 )
+PRESET_CUSTOM = "custom"
+PRESET_LINE = "line"
+PRESET_MIRRORED = "mirrored"
+PRESET_BARS = "bars"
+PRESET_STEREO_SPLIT = "stereo-split"
+PRESET_CHOICES = (
+    PRESET_MIRRORED,
+    PRESET_LINE,
+    PRESET_BARS,
+    PRESET_STEREO_SPLIT,
+    PRESET_CUSTOM,
+)
+COMPOSITE_NONE = "none"
+COMPOSITE_VIDEO_FILE = "video-file"
+COMPOSITE_CURRENT_CLIP = "current-resolve-clip"
 
 
 @dataclass
@@ -50,6 +69,11 @@ class RenderSettings:
     auto_import: bool
     include_audio: bool
     open_folder: bool
+    preset: str = DEFAULT_PRESET
+    auto_place: bool = False
+    track_name: str = DEFAULT_TRACK_NAME
+    composite_mode: str = COMPOSITE_NONE
+    composite_video_path: Optional[Path] = None
 
 
 def _normalize_color(value: str) -> str:
@@ -89,6 +113,18 @@ def _find_ffmpeg() -> Optional[str]:
         shutil.which("ffmpeg"),
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _find_ffprobe() -> Optional[str]:
+    candidates = [
+        shutil.which("ffprobe"),
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
     ]
     for candidate in candidates:
         if candidate and Path(candidate).exists():
@@ -241,61 +277,308 @@ def _open_folder(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+def _parse_frame_rate(rate_text: str) -> float:
+    try:
+        return float(Fraction(rate_text))
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _probe_media(path: Path) -> dict[str, float | int]:
+    ffprobe_bin = _find_ffprobe()
+    if ffprobe_bin is None:
+        raise RuntimeError("ffprobe was not found. Install ffmpeg so media probing is available.")
+
+    completed = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            str(path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.strip() or f"Could not inspect media file: {path}")
+
+    payload = json.loads(completed.stdout or "{}")
+    streams = payload.get("streams", [])
+    video_stream = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    format_info = payload.get("format", {})
+
+    width = int(video_stream.get("width", 0)) if video_stream else 0
+    height = int(video_stream.get("height", 0)) if video_stream else 0
+    frame_rate_text = "0/1"
+    if video_stream:
+        frame_rate_text = video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or "0/1"
+    fps = _parse_frame_rate(frame_rate_text)
+
+    duration_text = "0"
+    if video_stream and video_stream.get("duration"):
+        duration_text = video_stream.get("duration")
+    elif format_info.get("duration"):
+        duration_text = format_info.get("duration")
+    duration = float(duration_text)
+
+    return {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration": duration,
+        "frame_count": max(1, int(round(duration * fps))) if fps and duration else 1,
+    }
+
+
+def _secondary_color(primary_color: str) -> str:
+    red = int(primary_color[2:4], 16)
+    green = int(primary_color[4:6], 16)
+    blue = int(primary_color[6:8], 16)
+    return f"0x{255 - red:02X}{255 - green:02X}{255 - blue:02X}"
+
+
 def _build_output_path(settings: RenderSettings) -> Path:
     stem = settings.audio_path.stem.strip() or "audio"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return settings.output_dir / f"{stem}_waveform_{stamp}.mov"
+    purpose = "composite" if settings.composite_mode != COMPOSITE_NONE else "waveform"
+    preset_token = settings.preset.replace("-", "_")
+    return settings.output_dir / f"{stem}_{purpose}_{preset_token}_{stamp}.mov"
+
+
+def _build_waveform_filter(settings: RenderSettings, audio_label: str = "0:a", output_label: str = "wave") -> str:
+    if settings.preset == PRESET_STEREO_SPLIT:
+        channel_layout = "stereo"
+        mode = "cline"
+        draw_mode = "full"
+        colors = f"{settings.color}|{_secondary_color(settings.color)}"
+        split_channels = ":split_channels=1"
+    else:
+        channel_layout = "mono"
+        colors = settings.color
+        split_channels = ""
+        if settings.preset == PRESET_LINE:
+            mode = "line"
+            draw_mode = "full"
+        elif settings.preset == PRESET_BARS:
+            mode = "p2p"
+            draw_mode = "full"
+        elif settings.preset == PRESET_CUSTOM:
+            mode = settings.mode
+            draw_mode = "scale"
+        else:
+            mode = "cline"
+            draw_mode = "full"
+
+    return (
+        f"[{audio_label}]aformat=channel_layouts={channel_layout},"
+        f"showwaves=s={settings.width}x{settings.height}:mode={mode}:"
+        f"rate={settings.fps}:scale={settings.scale}{split_channels}:"
+        f"colors={colors}:draw={draw_mode},"
+        f"format=rgba,colorkey=0x000000:0.015:0.0[{output_label}]"
+    )
 
 
 def _build_ffmpeg_command(ffmpeg_bin: str, settings: RenderSettings, output_path: Path) -> list[str]:
-    filter_complex = (
-        f"color=c=black@0.0:s={settings.width}x{settings.height}:r={settings.fps},format=rgba[bg];"
-        f"[0:a]aformat=channel_layouts=mono,showwaves=s={settings.width}x{settings.height}:mode={settings.mode}:"
-        f"rate={settings.fps}:scale={settings.scale}:colors={settings.color},"
-        f"format=rgba,colorkey=0x000000:0.015:0.0[wave];"
-        f"[bg][wave]overlay=shortest=1:format=auto,format=rgba[v]"
-    )
     command = [
         ffmpeg_bin,
         "-hide_banner",
         "-y",
         "-i",
         str(settings.audio_path),
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "[v]",
-        "-c:v",
-        "qtrle",
-        "-pix_fmt",
-        "argb",
     ]
+
+    filters: list[str] = []
+    waveform_filter = _build_waveform_filter(settings)
+
+    if settings.composite_mode != COMPOSITE_NONE and settings.composite_video_path is not None:
+        command.extend(["-i", str(settings.composite_video_path)])
+        filters.append(
+            f"[1:v]scale={settings.width}:{settings.height}:force_original_aspect_ratio=decrease,"
+            f"pad={settings.width}:{settings.height}:(ow-iw)/2:(oh-ih)/2[base]"
+        )
+        filters.append(waveform_filter)
+        filters.append("[base][wave]overlay=shortest=1:format=auto,format=yuv422p10le[v]")
+    else:
+        filters.append(f"color=c=black@0.0:s={settings.width}x{settings.height}:r={settings.fps},format=rgba[bg]")
+        filters.append(waveform_filter)
+        filters.append("[bg][wave]overlay=shortest=1:format=auto,format=rgba[v]")
+
+    command.extend(["-filter_complex", ";".join(filters), "-map", "[v]"])
 
     if settings.include_audio:
         command.extend(["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"])
     else:
         command.append("-an")
 
+    if settings.composite_mode != COMPOSITE_NONE and settings.composite_video_path is not None:
+        command.extend(["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"])
+    else:
+        command.extend(["-c:v", "qtrle", "-pix_fmt", "argb"])
+
     command.append(str(output_path))
     return command
 
 
-def _import_into_media_pool(project: Optional[object], output_path: Path) -> str:
+def _import_into_media_pool(project: Optional[object], output_path: Path) -> tuple[str, Optional[object]]:
     if project is None:
-        return "No active project was available, so the clip was generated but not imported."
+        return "No active project was available, so the clip was generated but not imported.", None
 
     media_pool = project.GetMediaPool()
     if media_pool is None:
-        return "The clip was generated, but Resolve did not expose a Media Pool for import."
+        return "The clip was generated, but Resolve did not expose a Media Pool for import.", None
 
     try:
         imported = media_pool.ImportMedia([str(output_path)])
     except Exception as exc:
-        return f"The clip was generated, but import failed: {exc}"
+        return f"The clip was generated, but import failed: {exc}", None
 
     if imported:
-        return "Generated clip imported into the current project's Media Pool."
-    return "The clip was generated, but Resolve returned no imported Media Pool items."
+        return "Generated clip imported into the current project's Media Pool.", imported[0]
+    return "The clip was generated, but Resolve returned no imported Media Pool items.", None
+
+
+def _timecode_to_frame_number(timecode: str, fps: float) -> int:
+    normalized = timecode.strip()
+    drop_frame = ";" in normalized or (abs(fps - 29.97) < 0.02) or (abs(fps - 59.94) < 0.02)
+    fields = [int(field) for field in re.split(r"[:;]", normalized)]
+    if len(fields) != 4:
+        raise ValueError(f"Unsupported timecode format: {timecode}")
+
+    hours, minutes, seconds, frames = fields
+    nominal_fps = round(fps)
+    total_minutes = hours * 60 + minutes
+    total_frames = ((hours * 3600) + (minutes * 60) + seconds) * nominal_fps + frames
+
+    if drop_frame:
+        if nominal_fps == 30:
+            dropped = 2 * (total_minutes - total_minutes // 10)
+        elif nominal_fps == 60:
+            dropped = 4 * (total_minutes - total_minutes // 10)
+        else:
+            dropped = 0
+        total_frames -= dropped
+
+    return total_frames
+
+
+def _timeline_playhead_frame(project: object) -> int:
+    timeline = project.GetCurrentTimeline()
+    if timeline is None:
+        raise RuntimeError("No current timeline is loaded.")
+
+    fps = _infer_defaults(project)[2]
+    current_timecode = timeline.GetCurrentTimecode()
+    start_timecode = timeline.GetStartTimecode()
+    start_frame = int(timeline.GetStartFrame())
+
+    return start_frame + (
+        _timecode_to_frame_number(current_timecode, fps) - _timecode_to_frame_number(start_timecode, fps)
+    )
+
+
+def _ensure_waveform_track(project: object, track_name: str) -> int:
+    timeline = project.GetCurrentTimeline()
+    if timeline is None:
+        raise RuntimeError("No current timeline is loaded.")
+
+    track_count = int(timeline.GetTrackCount("video"))
+    for track_index in range(1, track_count + 1):
+        try:
+            if timeline.GetTrackName("video", track_index) == track_name:
+                return track_index
+        except Exception:
+            continue
+
+    if not timeline.AddTrack("video"):
+        return max(1, track_count)
+
+    track_count = int(timeline.GetTrackCount("video"))
+    try:
+        timeline.SetTrackName("video", track_count, track_name)
+    except Exception:
+        pass
+    return track_count
+
+
+def _place_imported_clip(project: Optional[object], media_pool_item: Optional[object], output_path: Path, settings: RenderSettings) -> str:
+    if project is None or media_pool_item is None:
+        return "Auto-placement skipped because Resolve did not expose a project or imported clip item."
+
+    timeline = project.GetCurrentTimeline()
+    if timeline is None:
+        return "Auto-placement skipped because no current timeline is loaded."
+
+    media_pool = project.GetMediaPool()
+    if media_pool is None:
+        return "Auto-placement skipped because Resolve did not expose the Media Pool."
+
+    try:
+        target_track = _ensure_waveform_track(project, settings.track_name)
+        record_frame = _timeline_playhead_frame(project)
+        media_info = _probe_media(output_path)
+        frame_count = int(media_info["frame_count"])
+        clip_info = {
+            "mediaPoolItem": media_pool_item,
+            "startFrame": 0,
+            "endFrame": max(0, frame_count - 1),
+            "recordFrame": record_frame,
+            "trackIndex": target_track,
+            "mediaType": 1,
+        }
+        appended = media_pool.AppendToTimeline([clip_info])
+        if appended:
+            return f"Placed the generated clip on video track {target_track} at the current playhead."
+        return "Resolve imported the clip, but timeline placement returned no inserted timeline item."
+    except Exception as exc:
+        return f"Resolve imported the clip, but auto-placement failed: {exc}"
+
+
+def _resolve_current_video_clip_path(project: Optional[object]) -> tuple[Optional[Path], str]:
+    if project is None:
+        return None, "Resolve is not connected, so there is no current timeline clip to composite over."
+
+    timeline = project.GetCurrentTimeline()
+    if timeline is None:
+        return None, "No current timeline is loaded."
+
+    try:
+        timeline_item = timeline.GetCurrentVideoItem()
+    except Exception as exc:
+        return None, f"Resolve could not read the current video item: {exc}"
+
+    if timeline_item is None:
+        return None, "No current video clip was found under the playhead."
+
+    try:
+        media_pool_item = timeline_item.GetMediaPoolItem()
+    except Exception as exc:
+        return None, f"Resolve could not access the source media for the current clip: {exc}"
+
+    if media_pool_item is None:
+        return None, "The current timeline clip does not expose a Media Pool item."
+
+    candidate_values: list[str] = []
+    for fetcher in (media_pool_item.GetClipProperty, media_pool_item.GetMetadata):
+        try:
+            snapshot = fetcher()
+        except Exception:
+            snapshot = None
+        if isinstance(snapshot, dict):
+            for key, value in snapshot.items():
+                if isinstance(value, str) and value and "path" in str(key).lower():
+                    candidate_values.append(value)
+
+    for value in candidate_values:
+        candidate_path = Path(value).expanduser()
+        if candidate_path.exists():
+            return candidate_path, f"Using current Resolve clip: {candidate_path.name}"
+
+    return None, "Could not determine a source file path for the current video clip under the playhead."
 
 
 class WaveformOverlayApp:
@@ -411,7 +694,7 @@ class WaveformOverlayApp:
                     {"Spacing": 20},
                     [
                         self.ui.CheckBox({"ID": "autoImport", "Text": "Import into current project", "Checked": True}),
-                        self.ui.CheckBox({"ID": "includeAudio", "Text": "Include audio in generated clip", "Checked": False}),
+                        self.ui.CheckBox({"ID": "includeAudio", "Text": "Include audio in generated clip", "Checked": True}),
                         self.ui.CheckBox({"ID": "openFolderAfter", "Text": "Open output folder after render", "Checked": True}),
                     ],
                 ),
@@ -518,6 +801,11 @@ class WaveformOverlayApp:
             auto_import=bool(self.items["autoImport"].Checked),
             include_audio=bool(self.items["includeAudio"].Checked),
             open_folder=bool(self.items["openFolderAfter"].Checked),
+            preset=DEFAULT_PRESET,
+            auto_place=False,
+            track_name=DEFAULT_TRACK_NAME,
+            composite_mode=COMPOSITE_NONE,
+            composite_video_path=None,
         )
 
     def _set_busy(self, busy: bool) -> None:
@@ -564,7 +852,7 @@ class WaveformOverlayApp:
         self.log(f"Render finished: {output_path.name}")
 
         if settings.auto_import:
-            import_message = _import_into_media_pool(self.context.project, output_path)
+            import_message, _imported_item = _import_into_media_pool(self.context.project, output_path)
             self.log(import_message)
 
         if settings.open_folder:
